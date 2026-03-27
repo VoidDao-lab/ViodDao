@@ -32,27 +32,50 @@ function extractImagePrompt(text) {
     .trim() || text;
 }
 
-// Generate image using ofox.ai (OpenAI-compatible endpoint)
+// Generate image using 通义万相 (Alibaba DashScope)
 async function generateImage(prompt) {
-  const response = await fetch('https://api.ofox.ai/v1/images/generations', {
+  // 先用 Claude 把中文翻译成英文
+  const translateReply = await client.messages.create({
+    model: 'anthropic/claude-sonnet-4.6', max_tokens: 200,
+    messages: [{role:'user', content: `Translate this to English for an AI image generator. Reply with ONLY the English translation: "${prompt}"`}]
+  });
+  const englishPrompt = translateReply.content[0].text.trim();
+  console.log('英文提示词:', englishPrompt);
+
+  // 提交异步任务
+  const response = await fetch('https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'Authorization': `Bearer ${process.env.ANTHROPIC_API_KEY}`
+      'Authorization': `Bearer ${process.env.WANXIANG_API_KEY}`,
+      'X-DashScope-Async': 'enable'
     },
     body: JSON.stringify({
-      model: 'dall-e-3',
-      prompt: prompt,
-      n: 1,
-      size: '1024x1024'
+      model: 'wanx2.1-t2i-turbo',
+      input: { prompt: englishPrompt },
+      parameters: { size: '1024*1024', n: 1 }
     })
   });
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`Image generation failed: ${err}`);
-  }
   const data = await response.json();
-  return data.data[0].url;
+  if (!response.ok || data.code) throw new Error(`通义万相提交失败: ${JSON.stringify(data)}`);
+
+  const taskId = data.output.task_id;
+  console.log('任务ID:', taskId);
+
+  // 轮询等待结果（最多等90秒）
+  for (let i = 0; i < 30; i++) {
+    await new Promise(r => setTimeout(r, 3000));
+    const poll = await fetch(`https://dashscope.aliyuncs.com/api/v1/tasks/${taskId}`, {
+      headers: { 'Authorization': `Bearer ${process.env.WANXIANG_API_KEY}` }
+    });
+    const pollData = await poll.json();
+    console.log('任务状态:', pollData.output?.task_status);
+    if (pollData.output?.task_status === 'SUCCEEDED') {
+      return pollData.output.results[0].url;
+    }
+    if (pollData.output?.task_status === 'FAILED') throw new Error('图片生成任务失败');
+  }
+  throw new Error('图片生成超时');
 }
 
 // Download image and upload to Feishu, return image_key
